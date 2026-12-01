@@ -1,9 +1,11 @@
 ## Interface: 16001
 ## Title: ForeverQuestKey
-## Notes: Spacebar progression, priority quest queue, and custom sounds for WoW Forever.
-## Author: Foxfair
-## Version: 1.2.9
+## Notes: Streamlines quest progression, reward selection, SPACE key interaction across quests/vendors/flight masters/bankers/trainers, and optional borderless Dialogue-style Quest UI.
+## Author: foxfair
+## Version: 1.4.4
+## IconTexture: Interface\AddOns\ForeverQuestKey\Textures\Icon
 ## SavedVariables: ForeverQuestKeyDB
 ## X-Curse-Project-ID: 1803606
 
+QuestUI.lua
 Core.lua

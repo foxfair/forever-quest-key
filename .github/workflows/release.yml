@@ -1,110 +1,93 @@
-name: Release Addon
+name: Package and Release Addon
 
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
 
 permissions:
   contents: write
 
-env:
-  PROJECT_NAME: ForeverQuestKey
-
 jobs:
-  release:
+  build-and-release:
     runs-on: ubuntu-latest
+    env:
+      ADDON_NAME: ForeverQuestKey
+
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Validate Addon Files & Metadata
+      - name: Lint Lua files with luacheck
+        uses: lunarmodules/luacheck@v1
+        continue-on-error: true
+        with:
+          args: .
+
+      - name: Validate tag matches TOC version
         run: |
-          test -f "${PROJECT_NAME}.toc" || { echo "Error: ${PROJECT_NAME}.toc missing"; exit 1; }
-          test -f "Core.lua" || { echo "Error: Core.lua missing"; exit 1; }
-          grep -qE "^## X-Curse-Project-ID:[[:space:]]*[1-9][0-9]*" "${PROJECT_NAME}.toc" || {
-            echo "Error: Valid numeric X-Curse-Project-ID missing in ${PROJECT_NAME}.toc"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          TOC_VERSION=$(grep -E '^## Version:' "${ADDON_NAME}.toc" | awk '{print $3}' | tr -d '\r')
+          echo "Tag version: ${TAG_VERSION} | TOC version: ${TOC_VERSION}"
+          if [ "${TAG_VERSION}" != "${TOC_VERSION}" ]; then
+            echo "Error: Git tag (${TAG_VERSION}) does not match ${ADDON_NAME}.toc Version (${TOC_VERSION})"
             exit 1
-          }
+          fi
 
-      - name: Build Addon Zip
-        id: build
+      - name: Package addon ZIP
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          ZIP_NAME="${PROJECT_NAME}-v${VERSION}.zip"
-
-          rm -rf dist
-          mkdir -p "dist/${PROJECT_NAME}"
-          cp Core.lua "${PROJECT_NAME}.toc" "dist/${PROJECT_NAME}/"
-          [ -f README.md ] && cp README.md "dist/${PROJECT_NAME}/"
-
-          (cd dist && zip -rq "${ZIP_NAME}" "${PROJECT_NAME}")
-
-          echo "zip_path=dist/${ZIP_NAME}" >> "$GITHUB_OUTPUT"
-          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          TAG_NAME="${GITHUB_REF_NAME}"
+          PKG_DIR="dist/${ADDON_NAME}"
+          mkdir -p "${PKG_DIR}"
+          cp -r "${ADDON_NAME}.toc" *.lua README.md Textures "${PKG_DIR}/"
+          (cd dist && zip -r "../${ADDON_NAME}-${TAG_NAME}.zip" "${ADDON_NAME}")
+          ls -lh "${ADDON_NAME}-${TAG_NAME}.zip"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ steps.build.outputs.zip_path }}
+          files: ${{ env.ADDON_NAME }}-${{ github.ref_name }}.zip
           generate_release_notes: true
 
-      - name: Upload to CurseForge
+      - name: Upload release ZIP to CurseForge
         env:
           CF_API_KEY: ${{ secrets.CF_API_KEY }}
+          PROJECT_ID: ${{ vars.CF_PROJECT_ID || '1803606' }}
         run: |
           if [ -z "${CF_API_KEY}" ]; then
-            echo "Error: CF_API_KEY repository secret is not set."
-            exit 1
+            echo "CF_API_KEY is not set; skipping CurseForge upload."
+            exit 0
           fi
 
-          CF_ID=$(grep -i "^## X-Curse-Project-ID:" "${PROJECT_NAME}.toc" | awk '{print $3}' | tr -d '\r')
-          IFACE=$(grep -i "^## Interface:" "${PROJECT_NAME}.toc" | awk '{print $3}' | tr -d '\r')
-          TARGET_VER="$((IFACE / 10000)).$(((IFACE / 100) % 100)).$((IFACE % 100))"
-
-          echo "Uploading ${{ steps.build.outputs.zip_name }} to CurseForge Project ID: ${CF_ID} (Target WoW Version: ${TARGET_VER})"
-
-          VERSIONS_JSON=$(curl -sS -H "X-Api-Token: ${CF_API_KEY}" "https://wow.curseforge.com/api/game/versions")
-          CLASSIC_VER_ID=$(echo "${VERSIONS_JSON}" | jq -r --arg ver "${TARGET_VER}" '
-            ([.[] | select(.gameVersionTypeID == 67408 and .name == $ver)] | first | .id) //
-            ([.[] | select(.name == $ver)] | first | .id)
-          ')
-
-          if [ -z "${CLASSIC_VER_ID}" ] || [ "${CLASSIC_VER_ID}" = "null" ]; then
-            echo "Error: Could not find CurseForge gameVersion ID for '${TARGET_VER}'."
-            echo "Available 1.60* versions on CurseForge:"
-            echo "${VERSIONS_JSON}" | jq -c '[.[] | select(.name | startswith("1.60"))]'
-            exit 1
+          TAG_NAME="${GITHUB_REF_NAME}"
+          ZIP_FILE="${ADDON_NAME}-${TAG_NAME}.zip"
+          CHANGELOG=$(git tag -l --format='%(contents)' "${TAG_NAME}" | sed '/^-----BEGIN PGP SIGNATURE-----/,$d')
+          if [ -z "${CHANGELOG}" ]; then
+            CHANGELOG="Release ${TAG_NAME}"
           fi
-
-          echo "Resolved CurseForge gameVersion ID for ${TARGET_VER}: ${CLASSIC_VER_ID}"
 
           METADATA=$(jq -n \
-            --arg changelog "Release ${{ github.ref_name }}" \
-            --arg displayName "${PROJECT_NAME} ${{ github.ref_name }}" \
-            --argjson gameVer "${CLASSIC_VER_ID}" \
+            --arg changelog "${CHANGELOG}" \
+            --arg displayName "${ADDON_NAME} ${TAG_NAME}" \
             '{
               changelog: $changelog,
               changelogType: "markdown",
               displayName: $displayName,
-              releaseType: "release",
-              gameVersions: [$gameVer]
+              gameVersionNames: ["1.60.1"],
+              releaseType: "release"
             }')
 
-          HTTP_CODE=$(curl -sS -o cf_response.json -w "%{http_code}" \
-            -X POST "https://wow.curseforge.com/api/projects/${CF_ID}/upload-file" \
+          HTTP_CODE=$(curl -s -o cf_response.json -w "%{http_code}" \
             -H "X-Api-Token: ${CF_API_KEY}" \
             -F "metadata=${METADATA}" \
-            -F "file=@${{ steps.build.outputs.zip_path }}")
+            -F "file=@${ZIP_FILE}" \
+            "https://wow.curseforge.com/api/projects/${PROJECT_ID}/upload-file")
 
-          echo "CurseForge HTTP Status: ${HTTP_CODE}"
           cat cf_response.json
           echo ""
-
           if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
-            echo "Error: CurseForge upload failed with HTTP ${HTTP_CODE}"
+            echo "CurseForge upload failed with HTTP ${HTTP_CODE}"
             exit 1
           fi
