@@ -2,6 +2,7 @@ local ADDON_NAME, ns = ...
 
 local defaults = {
     autoOpenFirstQuest = false,
+    confirmMultiChoice = true, -- Require confirmation when NPC offers multiple choices (e.g., Quest + Vendor/Innkeeper)
     spaceInteract = true,
     rewardHotkeys = true,
     progressServices = true,
@@ -22,6 +23,7 @@ local defaults = {
 local db
 local selectedRewardIndex = nil
 local serviceInteractedThisSession = false
+local pendingGossipConfirm = false
 
 local bannerFrame
 local function ShowBanner(msg)
@@ -50,7 +52,7 @@ local function ShowBanner(msg)
     end
     bannerFrame.text:SetText(msg)
     bannerFrame:SetWidth(math.max(240, bannerFrame.text:GetStringWidth() + 36))
-    bannerFrame.hideAt = GetTime() + 2.2
+    bannerFrame.hideAt = GetTime() + 2.4
     bannerFrame:Show()
     bannerFrame:SetScript("OnUpdate", function(self)
         if GetTime() >= (self.hideAt or 0) then
@@ -156,93 +158,202 @@ local function IsServiceGossipOption(opt)
     return false
 end
 
-local function SelectBestGossipOption()
+-- Inspect total choices available on GossipFrame so multi-choice NPCs (e.g. Innkeeper + Quests) are respected
+local function AnalyzeGossipChoices()
+    local info = {
+        totalChoices = 0,
+        questCount = 0,
+        optionCount = 0,
+        bestKind = nil,      -- "active", "available", "service"
+        bestIndex = nil,     -- questID (C_GossipInfo) or 1-based index (Classic)
+        bestTitle = nil,
+        useModernAPI = false,
+    }
+
     if _G.C_GossipInfo and _G.C_GossipInfo.GetActiveQuests and _G.C_GossipInfo.GetAvailableQuests then
+        info.useModernAPI = true
         local active = _G.C_GossipInfo.GetActiveQuests() or {}
         local available = _G.C_GossipInfo.GetAvailableQuests() or {}
         local options = (_G.C_GossipInfo.GetOptions and _G.C_GossipInfo.GetOptions()) or {}
-        DebugLog(string.format("C_GossipInfo: active=%d, available=%d, options=%d", #active, #available, #options))
+
+        info.questCount = #active + #available
+        info.optionCount = #options
+        info.totalChoices = info.questCount + info.optionCount
 
         for _, q in ipairs(active) do
             if q.isComplete then
-                _G.C_GossipInfo.SelectActiveQuest(q.questID)
-                return true
+                info.bestKind = "active"
+                info.bestIndex = q.questID
+                info.bestTitle = q.title or "Completed Quest"
+                return info
             end
         end
         for _, q in ipairs(available) do
-            _G.C_GossipInfo.SelectAvailableQuest(q.questID)
-            return true
+            info.bestKind = "available"
+            info.bestIndex = q.questID
+            info.bestTitle = q.title or "Available Quest"
+            return info
         end
         if db.progressServices and not serviceInteractedThisSession then
             for _, opt in ipairs(options) do
                 if IsServiceGossipOption(opt) then
-                    serviceInteractedThisSession = true
-                    _G.C_GossipInfo.SelectOption(opt.gossipOptionID)
-                    return true
+                    info.bestKind = "service"
+                    info.bestIndex = opt.gossipOptionID
+                    info.bestTitle = opt.name or "Service"
+                    return info
                 end
             end
         end
+        return info
     end
 
-    if _G.GetGossipActiveQuests then
+    -- Classic Gossip API fallback
+    local numActive = _G.GetNumGossipActiveQuests and _G.GetNumGossipActiveQuests() or 0
+    local numAvail = _G.GetNumGossipAvailableQuests and _G.GetNumGossipAvailableQuests() or 0
+    local rawOpts = _G.GetGossipOptions and { _G.GetGossipOptions() } or {}
+    local numOpts = math.floor(#rawOpts / 2)
+
+    info.questCount = numActive + numAvail
+    info.optionCount = numOpts
+    info.totalChoices = info.questCount + info.optionCount
+
+    if _G.GetGossipActiveQuests and numActive > 0 then
         local active = { _G.GetGossipActiveQuests() }
-        local stride = (_G.GetNumGossipActiveQuests and _G.GetNumGossipActiveQuests() > 0) and (#active / _G.GetNumGossipActiveQuests()) or 4
+        local stride = #active / numActive
         if stride >= 4 then
             local idx = 0
             for i = 1, #active, stride do
                 idx = idx + 1
-                local isComplete = active[i + 3]
-                if isComplete then
-                    _G.SelectGossipActiveQuest(idx)
-                    return true
+                if active[i + 3] then
+                    info.bestKind = "active"
+                    info.bestIndex = idx
+                    info.bestTitle = active[i] or "Completed Quest"
+                    return info
                 end
             end
         end
     end
 
-    if _G.GetGossipAvailableQuests then
+    if _G.GetGossipAvailableQuests and numAvail > 0 then
         local avail = { _G.GetGossipAvailableQuests() }
-        if #avail > 0 then
-            _G.SelectGossipAvailableQuest(1)
-            return true
-        end
+        info.bestKind = "available"
+        info.bestIndex = 1
+        info.bestTitle = avail[1] or "Available Quest"
+        return info
     end
 
-    if db.progressServices and not serviceInteractedThisSession and _G.GetGossipOptions then
-        local opts = { _G.GetGossipOptions() }
+    if db.progressServices and not serviceInteractedThisSession and numOpts > 0 then
         local idx = 0
-        for i = 1, #opts, 2 do
+        for i = 1, #rawOpts, 2 do
             idx = idx + 1
-            local optType = opts[i + 1]
-            if type(optType) == "string" and SERVICE_ICONS[optType:lower()] then
-                serviceInteractedThisSession = true
-                _G.SelectGossipOption(idx)
-                return true
-            elseif type(optType) == "number" and SERVICE_ICON_IDS[optType] then
-                serviceInteractedThisSession = true
-                _G.SelectGossipOption(idx)
-                return true
+            local optType = rawOpts[i + 1]
+            local isSvc = (type(optType) == "string" and SERVICE_ICONS[optType:lower()])
+                or (type(optType) == "number" and SERVICE_ICON_IDS[optType])
+            if isSvc then
+                info.bestKind = "service"
+                info.bestIndex = idx
+                info.bestTitle = rawOpts[i] or "Service"
+                return info
             end
         end
     end
 
-    return false
+    return info
 end
 
-local function SelectBestQuestGreeting()
-    local numActive = _G.GetNumActiveQuests and _G.GetNumActiveQuests() or 0
-    local numAvail = _G.GetNumAvailableQuests and _G.GetNumAvailableQuests() or 0
-    DebugLog(string.format("QuestGreeting: active=%d, available=%d", numActive, numAvail))
-
-    for i = 1, numActive do
-        local _, isComplete = _G.GetActiveTitle(i)
-        if isComplete then
-            _G.SelectActiveQuest(i)
+local function ExecuteGossipChoice(info)
+    if not info or not info.bestKind then return false end
+    if info.useModernAPI then
+        if info.bestKind == "active" then
+            _G.C_GossipInfo.SelectActiveQuest(info.bestIndex)
+            return true
+        elseif info.bestKind == "available" then
+            _G.C_GossipInfo.SelectAvailableQuest(info.bestIndex)
+            return true
+        elseif info.bestKind == "service" then
+            serviceInteractedThisSession = true
+            _G.C_GossipInfo.SelectOption(info.bestIndex)
+            return true
+        end
+    else
+        if info.bestKind == "active" then
+            _G.SelectGossipActiveQuest(info.bestIndex)
+            return true
+        elseif info.bestKind == "available" then
+            _G.SelectGossipAvailableQuest(info.bestIndex)
+            return true
+        elseif info.bestKind == "service" then
+            serviceInteractedThisSession = true
+            _G.SelectGossipOption(info.bestIndex)
             return true
         end
     end
-    if numAvail > 0 then
-        _G.SelectAvailableQuest(1)
+    return false
+end
+
+local function SelectBestGossipOption(isAutoOpen)
+    local info = AnalyzeGossipChoices()
+    DebugLog(string.format("Gossip choices: total=%d (quests=%d, options=%d), best=%s",
+        info.totalChoices, info.questCount, info.optionCount, tostring(info.bestKind)))
+
+    if not info.bestKind then
+        return false
+    end
+
+    -- Never auto-open on GOSSIP_SHOW if the NPC has multiple choices (e.g., Quest + Vendor/Innkeeper)
+    if isAutoOpen and info.totalChoices > 1 then
+        DebugLog("Multiple NPC choices detected — keeping gossip menu open for player selection")
+        return false
+    end
+
+    -- When player presses SPACE on a multi-choice NPC, require a confirmation press first
+    if not isAutoOpen and db.confirmMultiChoice and info.totalChoices > 1 and not pendingGossipConfirm then
+        pendingGossipConfirm = true
+        ShowBanner(string.format("Multiple choices (%d) — press SPACE again for: %s", info.totalChoices, info.bestTitle or "Quest"))
+        return true
+    end
+
+    pendingGossipConfirm = false
+    return ExecuteGossipChoice(info)
+end
+
+local function SelectBestQuestGreeting(isAutoOpen)
+    local numActive = _G.GetNumActiveQuests and _G.GetNumActiveQuests() or 0
+    local numAvail = _G.GetNumAvailableQuests and _G.GetNumAvailableQuests() or 0
+    local total = numActive + numAvail
+    DebugLog(string.format("QuestGreeting: active=%d, available=%d", numActive, numAvail))
+
+    if isAutoOpen and total > 1 then
+        return false
+    end
+
+    local bestKind, bestIdx, bestTitle
+    for i = 1, numActive do
+        local title, isComplete = _G.GetActiveTitle(i)
+        if isComplete then
+            bestKind, bestIdx, bestTitle = "active", i, title
+            break
+        end
+    end
+    if not bestKind and numAvail > 0 then
+        local title = _G.GetAvailableTitle and _G.GetAvailableTitle(1) or "Quest"
+        bestKind, bestIdx, bestTitle = "available", 1, title
+    end
+
+    if not bestKind then return false end
+
+    if not isAutoOpen and db.confirmMultiChoice and total > 1 and not pendingGossipConfirm then
+        pendingGossipConfirm = true
+        ShowBanner(string.format("Multiple quests (%d) — press SPACE again for: %s", total, bestTitle or "Quest"))
+        return true
+    end
+
+    pendingGossipConfirm = false
+    if bestKind == "active" then
+        _G.SelectActiveQuest(bestIdx)
+        return true
+    elseif bestKind == "available" then
+        _G.SelectAvailableQuest(bestIdx)
         return true
     end
     return false
@@ -279,12 +390,12 @@ local function HandleSpaceProgression()
                 return true
             end
         elseif _G.QuestFrameGreetingPanel and _G.QuestFrameGreetingPanel:IsVisible() then
-            return SelectBestQuestGreeting()
+            return SelectBestQuestGreeting(false)
         end
     end
 
     if _G.GossipFrame and _G.GossipFrame:IsVisible() then
-        return SelectBestGossipOption()
+        return SelectBestGossipOption(false)
     end
 
     return false
@@ -332,7 +443,7 @@ local optionsFrame
 
 local function ApplyOptionsHeight(customUiEnabled)
     if not optionsFrame then return end
-    optionsFrame:SetHeight(customUiEnabled and 670 or 295)
+    optionsFrame:SetHeight(customUiEnabled and 700 or 325)
 end
 
 local function CreateOptionsFrame()
@@ -347,7 +458,7 @@ local function CreateOptionsFrame()
 
     local f = CreateFrame("Frame", "ForeverQuestKeyOptions", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     f:SetWidth(420)
-    f:SetHeight(db.enableCustomQuestUI and 670 or 295)
+    f:SetHeight(db.enableCustomQuestUI and 700 or 325)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -390,9 +501,17 @@ local function CreateOptionsFrame()
         UpdateKeyBindings()
     end)
 
+    local confirmMultiCb = CreateFrame("CheckButton", "FQK_ConfirmMultiChoiceCB", f, "UICheckButtonTemplate")
+    confirmMultiCb:SetPoint("TOPLEFT", spaceCb, "BOTTOMLEFT", 0, -4)
+    _G[confirmMultiCb:GetName() .. "Text"]:SetText("Confirm First When NPC Has Multiple Choices (Quest + Vendor)")
+    confirmMultiCb:SetChecked(db.confirmMultiChoice)
+    confirmMultiCb:SetScript("OnClick", function(self)
+        db.confirmMultiChoice = self:GetChecked() and true or false
+    end)
+
     local autoCb = CreateFrame("CheckButton", "FQK_AutoOpenQuestCB", f, "UICheckButtonTemplate")
-    autoCb:SetPoint("TOPLEFT", spaceCb, "BOTTOMLEFT", 0, -4)
-    _G[autoCb:GetName() .. "Text"]:SetText("Auto-Select Priority Quest on NPC Greeting")
+    autoCb:SetPoint("TOPLEFT", confirmMultiCb, "BOTTOMLEFT", 0, -4)
+    _G[autoCb:GetName() .. "Text"]:SetText("Auto-Open Single Quest on NPC Greeting")
     autoCb:SetChecked(db.autoOpenFirstQuest)
     autoCb:SetScript("OnClick", function(self)
         db.autoOpenFirstQuest = self:GetChecked() and true or false
@@ -440,6 +559,7 @@ local function CreateOptionsFrame()
             db[k] = v
         end
         spaceCb:SetChecked(db.spaceInteract)
+        confirmMultiCb:SetChecked(db.confirmMultiChoice)
         autoCb:SetChecked(db.autoOpenFirstQuest)
         serviceCb:SetChecked(db.progressServices)
         rewardCb:SetChecked(db.rewardHotkeys)
@@ -487,6 +607,7 @@ loader:SetScript("OnEvent", function(_, event, arg1)
         if _G.QuestFrame then
             _G.QuestFrame:HookScript("OnHide", function()
                 selectedRewardIndex = nil
+                pendingGossipConfirm = false
                 HighlightRewardChoice(nil)
                 UpdateKeyBindings()
             end)
@@ -494,28 +615,34 @@ loader:SetScript("OnEvent", function(_, event, arg1)
         if _G.GossipFrame then
             _G.GossipFrame:HookScript("OnHide", function()
                 serviceInteractedThisSession = false
+                pendingGossipConfirm = false
                 UpdateKeyBindings()
             end)
         end
     elseif event == "GOSSIP_SHOW" then
         serviceInteractedThisSession = false
+        pendingGossipConfirm = false
         UpdateKeyBindings()
         if db.autoOpenFirstQuest then
-            SelectBestGossipOption()
+            SelectBestGossipOption(true)
         end
     elseif event == "QUEST_GREETING" then
+        pendingGossipConfirm = false
         UpdateKeyBindings()
         if db.autoOpenFirstQuest then
-            SelectBestQuestGreeting()
+            SelectBestQuestGreeting(true)
         end
     elseif event == "QUEST_COMPLETE" then
         selectedRewardIndex = nil
+        pendingGossipConfirm = false
         HighlightRewardChoice(nil)
         UpdateKeyBindings()
     elseif event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" then
+        pendingGossipConfirm = false
         UpdateKeyBindings()
     elseif event == "GOSSIP_CLOSED" or event == "QUEST_FINISHED" or event == "PLAYER_REGEN_ENABLED" then
         selectedRewardIndex = nil
+        pendingGossipConfirm = false
         HighlightRewardChoice(nil)
         UpdateKeyBindings()
     end

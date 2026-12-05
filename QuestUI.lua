@@ -361,7 +361,6 @@ local function SetNativePanelArtVisible(frame, visible)
     end
 end
 
--- Borderless bright warm cream-yellow Dialogue-style parchment surface (no outer or inner border frames)
 local function UpdateCustomWindowChrome(hostFrame, scrollFrame, titleRegion, enabled, useBright)
     if not hostFrame then return end
 
