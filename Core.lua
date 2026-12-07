@@ -2,7 +2,7 @@ local ADDON_NAME, ns = ...
 
 local defaults = {
     autoOpenFirstQuest = false,
-    confirmMultiChoice = true, -- Require confirmation when NPC offers multiple choices (e.g., Quest + Vendor/Innkeeper)
+    confirmMultiChoice = true,
     spaceInteract = true,
     rewardHotkeys = true,
     progressServices = true,
@@ -158,13 +158,17 @@ local function IsServiceGossipOption(opt)
     return false
 end
 
--- Inspect total choices available on GossipFrame so multi-choice NPCs (e.g. Innkeeper + Quests) are respected
+-- Priority order when multiple quests are available:
+--   1. Completed quest   (active quest with isComplete == true)
+--   2. Unaccepted quest  (available quest ready to accept)
+--   3. Unfinished quest  (active quest with isComplete == false/nil)
+--   4. Service option    (vendor, taxi, banker, trainer, binder)
 local function AnalyzeGossipChoices()
     local info = {
         totalChoices = 0,
         questCount = 0,
         optionCount = 0,
-        bestKind = nil,      -- "active", "available", "service"
+        bestKind = nil,      -- "active_complete", "available", "active_unfinished", "service"
         bestIndex = nil,     -- questID (C_GossipInfo) or 1-based index (Classic)
         bestTitle = nil,
         useModernAPI = false,
@@ -180,20 +184,35 @@ local function AnalyzeGossipChoices()
         info.optionCount = #options
         info.totalChoices = info.questCount + info.optionCount
 
+        -- Priority 1: Completed quest
         for _, q in ipairs(active) do
             if q.isComplete then
-                info.bestKind = "active"
+                info.bestKind = "active_complete"
                 info.bestIndex = q.questID
                 info.bestTitle = q.title or "Completed Quest"
                 return info
             end
         end
+
+        -- Priority 2: Unaccepted (available) quest
         for _, q in ipairs(available) do
             info.bestKind = "available"
             info.bestIndex = q.questID
-            info.bestTitle = q.title or "Available Quest"
+            info.bestTitle = q.title or "Unaccepted Quest"
             return info
         end
+
+        -- Priority 3: Unfinished (in-progress) quest
+        for _, q in ipairs(active) do
+            if not q.isComplete then
+                info.bestKind = "active_unfinished"
+                info.bestIndex = q.questID
+                info.bestTitle = q.title or "Unfinished Quest"
+                return info
+            end
+        end
+
+        -- Priority 4: Service option
         if db.progressServices and not serviceInteractedThisSession then
             for _, opt in ipairs(options) do
                 if IsServiceGossipOption(opt) then
@@ -217,6 +236,7 @@ local function AnalyzeGossipChoices()
     info.optionCount = numOpts
     info.totalChoices = info.questCount + info.optionCount
 
+    local firstUnfinishedIdx, firstUnfinishedTitle
     if _G.GetGossipActiveQuests and numActive > 0 then
         local active = { _G.GetGossipActiveQuests() }
         local stride = #active / numActive
@@ -225,23 +245,37 @@ local function AnalyzeGossipChoices()
             for i = 1, #active, stride do
                 idx = idx + 1
                 if active[i + 3] then
-                    info.bestKind = "active"
+                    -- Priority 1: Completed quest
+                    info.bestKind = "active_complete"
                     info.bestIndex = idx
                     info.bestTitle = active[i] or "Completed Quest"
                     return info
+                elseif not firstUnfinishedIdx then
+                    firstUnfinishedIdx = idx
+                    firstUnfinishedTitle = active[i] or "Unfinished Quest"
                 end
             end
         end
     end
 
+    -- Priority 2: Unaccepted (available) quest
     if _G.GetGossipAvailableQuests and numAvail > 0 then
         local avail = { _G.GetGossipAvailableQuests() }
         info.bestKind = "available"
         info.bestIndex = 1
-        info.bestTitle = avail[1] or "Available Quest"
+        info.bestTitle = avail[1] or "Unaccepted Quest"
         return info
     end
 
+    -- Priority 3: Unfinished (in-progress) quest
+    if firstUnfinishedIdx then
+        info.bestKind = "active_unfinished"
+        info.bestIndex = firstUnfinishedIdx
+        info.bestTitle = firstUnfinishedTitle
+        return info
+    end
+
+    -- Priority 4: Service option
     if db.progressServices and not serviceInteractedThisSession and numOpts > 0 then
         local idx = 0
         for i = 1, #rawOpts, 2 do
@@ -264,7 +298,7 @@ end
 local function ExecuteGossipChoice(info)
     if not info or not info.bestKind then return false end
     if info.useModernAPI then
-        if info.bestKind == "active" then
+        if info.bestKind == "active_complete" or info.bestKind == "active_unfinished" then
             _G.C_GossipInfo.SelectActiveQuest(info.bestIndex)
             return true
         elseif info.bestKind == "available" then
@@ -276,7 +310,7 @@ local function ExecuteGossipChoice(info)
             return true
         end
     else
-        if info.bestKind == "active" then
+        if info.bestKind == "active_complete" or info.bestKind == "active_unfinished" then
             _G.SelectGossipActiveQuest(info.bestIndex)
             return true
         elseif info.bestKind == "available" then
@@ -300,13 +334,11 @@ local function SelectBestGossipOption(isAutoOpen)
         return false
     end
 
-    -- Never auto-open on GOSSIP_SHOW if the NPC has multiple choices (e.g., Quest + Vendor/Innkeeper)
     if isAutoOpen and info.totalChoices > 1 then
         DebugLog("Multiple NPC choices detected — keeping gossip menu open for player selection")
         return false
     end
 
-    -- When player presses SPACE on a multi-choice NPC, require a confirmation press first
     if not isAutoOpen and db.confirmMultiChoice and info.totalChoices > 1 and not pendingGossipConfirm then
         pendingGossipConfirm = true
         ShowBanner(string.format("Multiple choices (%d) — press SPACE again for: %s", info.totalChoices, info.bestTitle or "Quest"))
@@ -317,6 +349,10 @@ local function SelectBestGossipOption(isAutoOpen)
     return ExecuteGossipChoice(info)
 end
 
+-- QuestGreeting priority order:
+--   1. Completed quest   (GetActiveTitle where isComplete == true)
+--   2. Unaccepted quest  (GetAvailableTitle index 1)
+--   3. Unfinished quest  (GetActiveTitle where isComplete == false/nil)
 local function SelectBestQuestGreeting(isAutoOpen)
     local numActive = _G.GetNumActiveQuests and _G.GetNumActiveQuests() or 0
     local numAvail = _G.GetNumAvailableQuests and _G.GetNumAvailableQuests() or 0
@@ -328,16 +364,28 @@ local function SelectBestQuestGreeting(isAutoOpen)
     end
 
     local bestKind, bestIdx, bestTitle
+    local firstUnfinishedIdx, firstUnfinishedTitle
+
+    -- Priority 1: Completed quest
     for i = 1, numActive do
         local title, isComplete = _G.GetActiveTitle(i)
         if isComplete then
-            bestKind, bestIdx, bestTitle = "active", i, title
+            bestKind, bestIdx, bestTitle = "active_complete", i, title
             break
+        elseif not firstUnfinishedIdx then
+            firstUnfinishedIdx, firstUnfinishedTitle = i, title
         end
     end
+
+    -- Priority 2: Unaccepted quest
     if not bestKind and numAvail > 0 then
-        local title = _G.GetAvailableTitle and _G.GetAvailableTitle(1) or "Quest"
+        local title = _G.GetAvailableTitle and _G.GetAvailableTitle(1) or "Unaccepted Quest"
         bestKind, bestIdx, bestTitle = "available", 1, title
+    end
+
+    -- Priority 3: Unfinished quest
+    if not bestKind and firstUnfinishedIdx then
+        bestKind, bestIdx, bestTitle = "active_unfinished", firstUnfinishedIdx, firstUnfinishedTitle
     end
 
     if not bestKind then return false end
@@ -349,7 +397,7 @@ local function SelectBestQuestGreeting(isAutoOpen)
     end
 
     pendingGossipConfirm = false
-    if bestKind == "active" then
+    if bestKind == "active_complete" or bestKind == "active_unfinished" then
         _G.SelectActiveQuest(bestIdx)
         return true
     elseif bestKind == "available" then
